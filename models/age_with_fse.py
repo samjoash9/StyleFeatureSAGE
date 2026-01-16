@@ -109,15 +109,12 @@ class AGEWithFSE(nn.Module):
     def _unfreeze_feature_editor(self):
         """Unfreeze only the feature editor part of FSE"""
         if hasattr(self.encoder, 'encoder'):  # FSEFull case
-            # In FSEFull, the feature editor is the trainable part
             for param in self.encoder.encoder.parameters():
                 param.requires_grad = True
-            # Freeze the rest
             for name, param in self.encoder.named_parameters():
                 if 'encoder' not in name:
                     param.requires_grad = False
         else:  # FSEInverter case
-            # In FSEInverter, we might want to train the fuser
             for name, param in self.encoder.named_parameters():
                 if 'fuser' in name:
                     param.requires_grad = True
@@ -128,69 +125,85 @@ class AGEWithFSE(nn.Module):
         if self.opts.checkpoint_path is not None:
             print('Loading AGE from checkpoint: {}'.format(self.opts.checkpoint_path))
             ckpt = torch.load(self.opts.checkpoint_path, map_location=torch.device('cpu'))
-            
             from collections import OrderedDict
             new_state_dict = OrderedDict()
             for k, v in ckpt['state_dict'].items():
                 name = k.replace('module.', '') 
                 new_state_dict[name] = v
             ckpt['state_dict'] = new_state_dict
-            
-            # Load Ax module weights
             self.ax.load_state_dict(get_keys(ckpt, 'ax'), strict=True)
             self.__load_latent_avg(ckpt)
         else:
             print('Using FSEInverter with checkpoint: {}'.format(self.opts.fse_checkpoint_path))
-            # Get latent average from FSE
             self.latent_avg = self.encoder.latent_avg
 
-    def forward(self, x, av_codes, resize=True, latent_mask=None, input_code=False, 
-                randomize_noise=True, inject_latent=None, return_latents=False, 
-                alpha=None, feature_scale=None):
-        
-        if input_code:
-            codes = x
-            # For feature editing with input codes, we need to handle this differently
-            if hasattr(self.opts, 'apply_feature_editing') and self.opts.apply_feature_editing:
-                raise NotImplementedError("Feature editing with input codes not implemented")
+    # ---------- New dynamic forward with residual Ax ---------- #
+    def apply_ax_with_residual(self, ocodes, av_codes, ax_layers=None):
+        """
+        Apply Ax edits with residual addition, dynamically mapping Ax outputs to latent layers.
+        ocodes: original latent codes from FSE
+        av_codes: average codes (for subtraction)
+        ax_layers: list of latent layers to modify (default all)
+        """
+        odw = ocodes[:, :6] - av_codes[:, :6]  # Ax edits only first 6 layers
+        dw, A, x_factors = self.ax(odw)
+
+        codes = ocodes.clone()
+        num_ax_layers = dw.shape[1]
+
+        # If no specific mapping, just map Ax outputs to first num_ax_layers
+        if ax_layers is None:
+            ax_layers = list(range(num_ax_layers))
         else:
-            # Use FSE to get initial codes and features
-            if self.encoder.training:
-                # If feature editor is trainable, don't use torch.no_grad()
+            # Clip layers so we don't go out of bounds
+            ax_layers = [min(l, codes.shape[1]-1) for l in ax_layers]
+
+        # Apply Ax residuals
+        for idx, layer in enumerate(ax_layers):
+            if idx < num_ax_layers:
+                codes[:, layer, :] += dw[:, idx, :]
+
+        return codes, A, x_factors
+
+    def forward(
+        self, x, av_codes, resize=True, latent_mask=None, input_code=False,
+        randomize_noise=True, inject_latent=None, return_latents=False,
+        alpha=None, feature_scale=None
+    ):
+        # =========================
+        # 1) Encode (FSE Inverter)
+        # =========================
+        if input_code:
+            ocodes = x
+            fused_feat = None
+        else:
+            with torch.set_grad_enabled(self.encoder.training):
                 if hasattr(self.encoder, 'encoder'):  # FSEFull
-                    images, ocodes, fused_feat, predicted_feat = self.encoder(x, return_latents=True)
+                    _, ocodes, fused_feat, _ = self.encoder(x, return_latents=True)
                 else:  # FSEInverter
-                    images, ocodes, fused_feat, w_feat = self.encoder(x, return_latents=True)
-            else:
-                # Frozen encoder - use no_grad for efficiency
-                with torch.no_grad():
-                    if hasattr(self.encoder, 'encoder'):  # FSEFull
-                        images, ocodes, fused_feat, predicted_feat = self.encoder(x, return_latents=True)
-                    else:  # FSEInverter
-                        images, ocodes, fused_feat, w_feat = self.encoder(x, return_latents=True)
-            
-            # Apply attribute factorization
-            odw = ocodes[:, :6] - av_codes[:, :6]
-            dw, A, x_factors = self.ax(odw)
-            
-            # Reconstruct codes with edited attributes
-            codes = torch.cat((dw + av_codes[:, :6], ocodes[:, 6:]), dim=1)
+                    _, ocodes, fused_feat, _ = self.encoder(x, return_latents=True)
 
-            # Normalize with latent average
-            if self.opts.start_from_latent_avg:
-                if self.opts.learn_in_w:
-                    # Make sure latent_avg is at least 2D: [num_styles, 512]
-                    if self.latent_avg.dim() == 1:
-                        latent_avg_expanded = self.latent_avg.unsqueeze(0).unsqueeze(0).repeat(codes.shape[0], codes.shape[1], 1)
-                    else:  # latent_avg is [num_styles, 512]
-                        # Slice if needed
-                        latent_avg_expanded = self.latent_avg[:codes.shape[1], :].unsqueeze(0).repeat(codes.shape[0], 1, 1)
-                    codes = codes + latent_avg_expanded
-                else:
-                    latent_avg_expanded = self.latent_avg.unsqueeze(0).repeat(codes.shape[0], 1, 1)
-                    codes = codes + latent_avg_expanded
+        # =========================
+        # 2) Ax — RESIDUAL ONLY
+        # =========================
+        # Detach so Ax cannot collapse into the inverter
+        odw = (ocodes[:, :6] - av_codes[:, :6]).detach()
 
-        # Apply latent masking if needed
+        dw, A, x_factors = self.ax(odw)
+
+        codes = ocodes.clone()
+
+        ax_alpha = (
+            alpha if alpha is not None
+            else getattr(self.opts, 'ax_alpha', 0.5)
+        )
+
+        # Residual edit (SAGE-style)
+        codes[:, :6] = ocodes[:, :6] + ax_alpha * dw
+
+        # =========================
+        # 3) Latent masking (optional)
+        # =========================
         if latent_mask is not None:
             for i in latent_mask:
                 if inject_latent is not None:
@@ -201,15 +214,17 @@ class AGEWithFSE(nn.Module):
                 else:
                     codes[:, i] = 0
 
-        # Apply feature editing if enabled
-        if hasattr(self.opts, 'apply_feature_editing') and self.opts.apply_feature_editing:
-            # Get current feature scale
-            current_feature_scale = feature_scale if feature_scale is not None else getattr(self.opts, 'feature_scale', 1.0)
-            
-            # Prepare features for editing
+        # =========================
+        # 4) Decode (with optional feature editing)
+        # =========================
+        if getattr(self.opts, 'apply_feature_editing', False):
+            current_feature_scale = (
+                feature_scale if feature_scale is not None
+                else getattr(self.opts, 'feature_scale', 1.0)
+            )
+
             feats = [None] * 9 + [fused_feat] + [None] * (17 - 9)
-            
-            # Generate with feature editing
+
             images, result_latent = self.decoder(
                 [codes],
                 input_is_latent=True,
@@ -220,74 +235,54 @@ class AGEWithFSE(nn.Module):
                 return_latents=return_latents
             )
         else:
-            # Standard generation without feature editing
-            input_is_latent = not input_code
             images, result_latent = self.decoder(
                 [codes],
-                input_is_latent=input_is_latent,
+                input_is_latent=True,
                 randomize_noise=randomize_noise,
                 return_latents=return_latents
             )
 
+        # =========================
+        # 5) Resize
+        # =========================
         if resize:
             images = self.face_pool(images)
 
+        # =========================
+        # 6) Return
+        # =========================
         if return_latents:
             return {
-                'y_hat': images, 
-                'latent': result_latent, 
-                'dw': [odw, dw], 
-                'A': A, 
+                'y_hat': images,
+                'latent': result_latent,
+                'dw': dw,
+                'A': A,
                 'x': x_factors,
-                'ocodes': ocodes,
-                'fused_feat': fused_feat if 'fused_feat' in locals() else None
+                'ocodes': ocodes
             }
         else:
             return {
-                'y_hat': images, 
-                'dw': [odw, dw], 
-                'A': A, 
+                'y_hat': images,
+                'dw': dw,
+                'A': A,
                 'x': x_factors,
                 'ocodes': ocodes
             }
 
-    def get_code(self, x, av_codes, resize=True, latent_mask=None, return_latents=False):
-        """Get style codes with attribute editing applied"""
-        with torch.no_grad():
-            if hasattr(self.encoder, 'encoder'):  # FSEFull
-                _, ocodes, _, _ = self.encoder(x, return_latents=True)
-            else:  # FSEInverter
-                _, ocodes, _, _ = self.encoder(x, return_latents=True)
-        
-        odw = ocodes - av_codes
-        dw, A, x_factors = self.ax(odw)
-        codes = torch.cat((dw + av_codes[:, :6], ocodes[:, 6:]), dim=1)
-        
-        return {
-            'odw': odw, 
-            'dw': dw, 
-            'A': A, 
-            'x': x_factors, 
-            'codes': codes, 
-            'ocodes': ocodes
-        }
 
-    def get_test_code(self, x, resize=True, latent_mask=None, return_latents=False):
-        """Get test codes without average codes (for inference)"""
+    def get_code(self, x, av_codes, resize=True, latent_mask=None, return_latents=False):
         with torch.no_grad():
-            if hasattr(self.encoder, 'encoder'):  # FSEFull
+            if hasattr(self.encoder, 'encoder'):
                 _, ocodes, _, _ = self.encoder(x, return_latents=True)
-            else:  # FSEInverter
+            else:
                 _, ocodes, _, _ = self.encoder(x, return_latents=True)
         
-        odw = ocodes[:, :6]  # Use raw codes without average subtraction
-        dw, A, x_factors = self.ax(odw)
-        
-        return { 
-            'A': A,  
-            'ocodes': ocodes,
+        codes, dw, x_factors = self.apply_ax_with_residual(ocodes, av_codes)
+        return {
+            'codes': codes,
             'dw': dw,
-            'x': x_factors
+            'x': x_factors,
+            'ocodes': ocodes
         }
 
     def set_opts(self, opts):
@@ -300,17 +295,3 @@ class AGEWithFSE(nn.Module):
                 self.latent_avg = self.latent_avg.repeat(repeat, 1)
         else:
             self.latent_avg = self.encoder.latent_avg
-
-    def toggle_feature_editor_training(self, enable=True):
-        """Dynamically enable/disable feature editor training"""
-        if hasattr(self.encoder, 'encoder'):  # FSEFull
-            for param in self.encoder.encoder.parameters():
-                param.requires_grad = enable
-            if enable:
-                self.encoder.encoder.train()
-            else:
-                self.encoder.encoder.eval()
-        else:  # FSEInverter
-            for name, param in self.encoder.named_parameters():
-                if 'fuser' in name:
-                    param.requires_grad = enable

@@ -12,12 +12,12 @@ python tools/get_class_embedding.py \
 
 python tools/train.py \
 --dataset_type=vgg_encode  \
---exp_dir=experiment/vgg_face_07 \
+--exp_dir=experiments/retry \
 --workers=4 \
 --batch_size=4 \
 --valid_batch_size=4 \
 --valid_workers=4 \
---val_interval=2500 \
+--val_interval=5000 \
 --save_interval=5000 \
 --start_from_latent_avg \
 --learn_in_w \
