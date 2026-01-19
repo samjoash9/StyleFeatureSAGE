@@ -1,6 +1,6 @@
 """
-Training script for SAGE using AGEWithFSE (FSE encoder + Ax module)
-Single-GPU version, supports class_embedding
+Training script for SAGE using AGEWithFSE - IMPROVED VERSION
+Adds diversity and edit magnitude losses to prevent collapse
 """
 import os
 import sys
@@ -29,6 +29,14 @@ from criteria.lpips.lpips import LPIPS
 from optimizer.ranger import Ranger
 from utils import common, train_utils
 
+# Add ID loss import
+try:
+    from criteria.id_loss import IDLoss
+    ID_LOSS_AVAILABLE = True
+except:
+    print("[WARNING] ID loss not available - reconstruction quality may suffer")
+    ID_LOSS_AVAILABLE = False
+
 
 def train():
     opts = TrainOptions().parse()
@@ -36,7 +44,7 @@ def train():
     # Single-GPU device
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     opts.device = device
-    local_rank = 0  # not used in single-GPU
+    local_rank = 0
 
     # Create experiment directories
     os.makedirs(opts.exp_dir, exist_ok=True)
@@ -52,40 +60,56 @@ def train():
     # Initialize network
     net = AGEWithFSE(opts).to(device)
 
-    # Ensure latent_avg exists for FSE training
+    # Ensure latent_avg exists
     if not hasattr(net, 'latent_avg') or net.latent_avg is None:
-        print("[INFO] Computing latent_avg for decoder (FSE mode)...")
+        print("[INFO] Computing latent_avg for decoder...")
         net.latent_avg = net.decoder.mean_latent(int(1e5))[0].detach()
 
     net.train()
+    # Keep FSE encoder in eval mode
+    if not getattr(opts, 'train_fse_encoder', False):
+        net.encoder.eval()
 
-    # Optimizer: always include Ax, optionally feature editor
+    # Optimizer: Ax + amplification modules (FSE frozen)
     params = list(net.ax.parameters())
-    if opts.train_feature_editor:
-        if hasattr(net.encoder, 'encoder'):  # FSEFull
-            params += list(net.encoder.encoder.parameters())
-        else:  # FSEInverter: train fuser only
-            params += [p for n, p in net.encoder.named_parameters() if 'fuser' in n]
+    
+    if net.use_amplifier:
+        params += list(net.edit_amplifier.parameters())
+        print("[INFO] Training EditAmplifier")
+    
+    if net.use_adaptive_scaler:
+        params += list(net.adaptive_scaler.parameters())
+        print("[INFO] Training AdaptiveScaler")
+    
+    if net.use_progressive_editor:
+        params += list(net.progressive_editor.parameters())
+        print("[INFO] Training ProgressiveEditor")
 
     optimizer = Ranger(params, lr=opts.learning_rate) if opts.optim_name.lower() != 'adam' else torch.optim.Adam(params, lr=opts.learning_rate)
 
-    # Dataset transforms using torchvision
+    normalize = transforms.Normalize([0.5, 0.5, 0.5],
+                                    [0.5, 0.5, 0.5])
+
     transforms_dict = {
         'transform_gt_train': transforms.Compose([
             transforms.Resize((opts.output_size, opts.output_size)),
             transforms.ToTensor(),
+            normalize,
         ]),
         'transform_source': transforms.Compose([
             transforms.Resize((opts.output_size, opts.output_size)),
             transforms.ToTensor(),
+            normalize,
         ]),
         'transform_valid': transforms.Compose([
             transforms.Resize((opts.output_size, opts.output_size)),
             transforms.ToTensor(),
+            normalize,
         ]),
         'transform_inference': transforms.Compose([
             transforms.Resize((opts.output_size, opts.output_size)),
             transforms.ToTensor(),
+            normalize,
         ]),
     }
 
@@ -117,6 +141,12 @@ def train():
     lpips_loss = LPIPS(net_type='vgg').to(device).eval() if opts.lpips_lambda > 0 else None
     sparse_loss_fn = sparse_loss.SparseLoss().to(device).eval() if opts.sparse_lambda > 0 else None
     orthogonal_loss_fn = orthogonal_loss.OrthogonalLoss(opts).to(device).eval() if opts.orthogonal_lambda > 0 else None
+    
+    # ID loss for preserving facial identity
+    id_loss = None
+    if opts.id_lambda > 0 and ID_LOSS_AVAILABLE:
+        id_loss = IDLoss().to(device).eval()
+        print("[INFO] Using ID loss for identity preservation")
 
     global_step = 0
 
@@ -127,11 +157,16 @@ def train():
             x, y, av_codes = x.to(device).float(), y.to(device).float(), av_codes.to(device).float()
 
             # Feature scale schedule
-            current_scale = min(1.0, global_step / opts.feature_scale_warmup) if opts.feature_scale_schedule else opts.feature_scale
+            current_scale = min(opts.feature_scale, (global_step / opts.feature_scale_warmup) * opts.feature_scale) if opts.feature_scale_schedule else opts.feature_scale
 
             outputs = net.forward(x, av_codes, return_latents=True, feature_scale=current_scale)
-            loss, loss_dict, id_logs = calc_loss(opts, outputs, y, orthogonal_loss_fn, sparse_loss_fn, lpips_loss)
+            loss, loss_dict, id_logs = calc_loss(opts, outputs, y, x, orthogonal_loss_fn, sparse_loss_fn, lpips_loss, id_loss, global_step)
+            
             loss.backward()
+            
+            # Gradient clipping for stability
+            torch.nn.utils.clip_grad_norm_(params, max_norm=1.0)
+            
             optimizer.step()
 
             # Logging
@@ -165,12 +200,18 @@ def train():
 def validate(opts, net, orthogonal, sparse, lpips, valid_loader, device, global_step, logger=None):
     net.eval()
     agg_loss_dict = []
+    
+    # Recreate ID loss if needed
+    id_loss = None
+    if opts.id_lambda > 0 and ID_LOSS_AVAILABLE:
+        id_loss = IDLoss().to(device).eval()
+    
     for batch_idx, batch in enumerate(valid_loader):
         x, y, av_codes = batch
         with torch.no_grad():
             x, y, av_codes = x.to(device).float(), y.to(device).float(), av_codes.to(device).float()
             outputs = net.forward(x, av_codes, return_latents=True)
-            loss, cur_loss_dict, id_logs = calc_loss(opts, outputs, y, orthogonal, sparse, lpips)
+            loss, cur_loss_dict, id_logs = calc_loss(opts, outputs, y, x, orthogonal, sparse, lpips, id_loss, global_step)
         agg_loss_dict.append(cur_loss_dict)
 
         if logger is not None:
@@ -178,40 +219,78 @@ def validate(opts, net, orthogonal, sparse, lpips, valid_loader, device, global_
                                  title='images/valid', subscript=f'{batch_idx:04d}')
         if global_step == 0 and batch_idx >= 4:
             net.train()
+            if not getattr(opts, 'train_fse_encoder', False):
+                net.encoder.eval()
             return None
 
     net.train()
+    if not getattr(opts, 'train_fse_encoder', False):
+        net.encoder.eval()
     loss_dict = train_utils.aggregate_loss_dict(agg_loss_dict)
     return loss_dict
 
 
-def calc_loss(opts, outputs, y, orthogonal, sparse, lpips):
+def calc_loss(opts, outputs, y, x, orthogonal, sparse, lpips, id_loss, global_step):
+    """
+    Improved loss calculation with diversity and edit magnitude losses
+    """
     loss_dict = {}
     loss = 0.0
     id_logs = None
 
-    # Resize target to match output for all pixel-wise losses
+    # Resize target to match output
     y_resized = F.interpolate(y, size=outputs['y_hat'].shape[-2:], mode='bilinear', align_corners=False)
 
+    # L2 Loss
     if opts.l2_lambda > 0:
         loss_l2 = F.mse_loss(outputs['y_hat'], y_resized)
         loss_dict['loss_l2'] = loss_l2
         loss += loss_l2 * opts.l2_lambda
 
+    # LPIPS Loss (perceptual)
     if opts.lpips_lambda > 0:
         loss_lpips = lpips(outputs['y_hat'], y_resized)
         loss_dict['loss_lpips'] = loss_lpips
         loss += loss_lpips * opts.lpips_lambda
 
+    # ID Loss (identity preservation) - CRITICAL for face quality
+    if opts.id_lambda > 0 and id_loss is not None:
+        # Resize input for ID loss
+        x_resized = F.interpolate(x, size=(256, 256), mode='bilinear', align_corners=False)
+        y_hat_resized = F.interpolate(outputs['y_hat'], size=(256, 256), mode='bilinear', align_corners=False)
+        loss_id = id_loss(y_hat_resized, x_resized)[0]
+        loss_dict['loss_id'] = loss_id
+        loss += loss_id * opts.id_lambda
+
+    # Orthogonal Loss (for A matrix)
     if opts.orthogonal_lambda > 0:
         loss_orthogonal_AB = orthogonal(outputs['A'])
         loss_dict['loss_orthogonal'] = loss_orthogonal_AB
         loss += loss_orthogonal_AB * opts.orthogonal_lambda
 
+    # Sparse Loss (for x factors)
     if opts.sparse_lambda > 0:
         loss_sparse = sparse(outputs['x'])
         loss_dict['loss_sparse'] = loss_sparse
         loss += loss_sparse * opts.sparse_lambda
+
+    # NEW: Diversity Loss - encourage variation between edited and original
+    if opts.diversity_lambda > 0 and global_step > 1000:  # Start after warmup
+        # Compare reconstruction with and without Ax
+        x_resized = F.interpolate(x, size=outputs['y_hat'].shape[-2:], mode='bilinear', align_corners=False)
+        diversity = -F.mse_loss(outputs['y_hat'], x_resized)  # Negative MSE = encourage difference
+        loss_dict['loss_diversity'] = -diversity  # Log positive value
+        loss += diversity * opts.diversity_lambda
+
+    # NEW: Edit Magnitude Loss - prevent Ax from outputting zeros
+    if opts.edit_magnitude_lambda > 0:
+        # Encourage non-zero edits
+        edit_magnitude = outputs['dw'].pow(2).mean()
+        # Want magnitude > 0, so minimize negative magnitude
+        magnitude_loss = 1.0 / (edit_magnitude + 1e-6)  # Inverse encourages larger edits
+        loss_dict['loss_edit_magnitude'] = edit_magnitude  # Log actual magnitude
+        loss_dict['loss_magnitude_penalty'] = magnitude_loss
+        loss += magnitude_loss * opts.edit_magnitude_lambda
 
     loss_dict['loss'] = loss
     return loss, loss_dict, id_logs
@@ -257,7 +336,6 @@ def parse_and_log_images(opts, logger, global_step, id_logs, x, y, y_hat, title,
                 cur_im_data[key] = id_logs[i][key]
         im_data.append(cur_im_data)
 
-    # Log to TensorBoard and save as .jpg
     log_images(logger, global_step, title, im_data=im_data, subscript=subscript)
 
 
@@ -267,19 +345,17 @@ def log_images(logger, global_step, name, im_data, subscript=None, log_latest=Fa
 
     fig = common.vis_faces(im_data)
 
-    # Save the figure as an image file
     step = 0 if log_latest else global_step
     path = os.path.join(logger.log_dir, name, f'{subscript}_{step:04d}.jpg') if subscript else os.path.join(logger.log_dir, name, f'{step:04d}.jpg')
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fig.savefig(path)
 
-    # Convert figure to tensor for TensorBoard
     fig.canvas.draw()
     w, h = fig.canvas.get_width_height()
-    buf, _ = fig.canvas.print_to_buffer()  # returns RGBA buffer
+    buf, _ = fig.canvas.print_to_buffer()
     img_arr = np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 4)
-    img_arr = img_arr[:, :, :3]  # discard alpha
-    img_arr = np.transpose(img_arr, (2, 0, 1))  # HWC -> CHW
+    img_arr = img_arr[:, :, :3]
+    img_arr = np.transpose(img_arr, (2, 0, 1))
     img_tensor = torch.tensor(img_arr)
 
     logger.add_image(name if subscript is None else f'{name}/{subscript}', img_tensor, global_step)

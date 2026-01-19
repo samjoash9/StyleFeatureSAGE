@@ -1,5 +1,6 @@
 """
-AGE Model with FSE Inverter and Feature Editing
+AGE Model with FSE Inverter and Feature Editing - IMPROVED VERSION
+Adds amplification networks to make Ax edits more visible
 """
 import math
 import torch
@@ -7,6 +8,7 @@ from torch import nn
 import torch.nn.functional as F
 from models.stylegan2.model import Generator
 from models.sfe import FSEInverter, FSEFull
+
 
 class EqualLinear(nn.Module):
     def __init__(self, in_dim, out_dim):
@@ -33,6 +35,131 @@ class EqualLinear(nn.Module):
         out = self.fc5(out)
         return out
 
+
+class EditAmplifier(nn.Module):
+    """Amplifies attribute edits in latent space"""
+    def __init__(self, latent_dim=512):
+        super().__init__()
+        self.amplify = nn.Sequential(
+            nn.Linear(latent_dim, latent_dim),
+            nn.LeakyReLU(0.2),
+            nn.Linear(latent_dim, latent_dim),
+            nn.Tanh()  # Bounded amplification [-1, 1]
+        )
+        # Learnable per-layer scaling
+        self.layer_scales = nn.Parameter(torch.ones(6) * 2.0)
+        
+    def forward(self, delta_w, base_scale=1.0):
+        """
+        delta_w: [batch, 6, 512] - edits from Ax
+        base_scale: global scaling factor
+        Returns: amplified deltas
+        """
+        batch_size, num_layers, dim = delta_w.shape
+        
+        # Apply neural amplification per layer
+        amplified = []
+        for i in range(num_layers):
+            layer_delta = delta_w[:, i, :]  # [batch, 512]
+            amp = self.amplify(layer_delta)  # Neural transform
+            # Combine original + amplified with learnable scaling
+            combined = layer_delta + self.layer_scales[i] * amp
+            amplified.append(combined)
+        
+        amplified = torch.stack(amplified, dim=1)  # [batch, 6, 512]
+        return base_scale * amplified
+
+
+class AdaptiveScaler(nn.Module):
+    """Learns optimal scaling for Ax based on input latent and attributes"""
+    def __init__(self, latent_dim=512, num_attributes=100):
+        super().__init__()
+        self.fc = nn.Sequential(
+            nn.Linear(latent_dim + num_attributes * 2, 256),  # x0 + x1 combined
+            nn.ReLU(),
+            nn.Linear(256, 128),
+            nn.ReLU(),
+            nn.Linear(128, 1),
+            nn.Sigmoid()
+        )
+        self.base_scale = nn.Parameter(torch.tensor(3.0))
+        
+    def forward(self, w_latent, x_factors):
+        """
+        w_latent: [batch, 512] - mean of first few layers
+        x_factors: list of [x0, x1] where each is [batch, 1, num_attr] or [batch, num_attr]
+        Returns: [batch, 1] scaling factor
+        """
+        # x_factors is a list: [x0, x1]
+        # Each element might be [batch, 1, num_attr] or [batch, num_attr]
+        if isinstance(x_factors, list):
+            # Squeeze to remove extra dimensions
+            x0 = x_factors[0].squeeze(1) if x_factors[0].dim() == 3 else x_factors[0]
+            x1 = x_factors[1].squeeze(1) if x_factors[1].dim() == 3 else x_factors[1]
+            x_combined = torch.cat([x0, x1], dim=1)  # [batch, num_attr*2]
+        else:
+            x_combined = x_factors.squeeze(1) if x_factors.dim() == 3 else x_factors
+            
+        combined = torch.cat([w_latent, x_combined], dim=1)
+        scale = self.fc(combined) * self.base_scale
+        return scale
+
+
+class ProgressiveAxEditor(nn.Module):
+    """Progressive editing at different style layers"""
+    def __init__(self, A_length=100, n_styles=18):
+        super().__init__()
+        # Coarse layers (0-7): global structure
+        self.coarse_transform = nn.Sequential(
+            nn.Linear(A_length * 2, 256),  # x0 + x1 combined
+            nn.LeakyReLU(0.2),
+            nn.Linear(256, 8 * 512)
+        )
+        # Fine layers (8-17): details
+        self.fine_transform = nn.Sequential(
+            nn.Linear(A_length * 2, 256),  # x0 + x1 combined
+            nn.LeakyReLU(0.2),
+            nn.Linear(256, 10 * 512)
+        )
+        self.coarse_scale = nn.Parameter(torch.ones(1) * 1.5)
+        self.fine_scale = nn.Parameter(torch.ones(1) * 1.0)
+        
+    def forward(self, x_factors, n_styles=18):
+        """
+        x_factors: list of [x0, x1] where each is [batch, 1, A_length] or [batch, A_length]
+        Returns: [batch, n_styles, 512] progressive edits
+        """
+        # Combine x_factors
+        if isinstance(x_factors, list):
+            # Squeeze to remove extra dimensions
+            x0 = x_factors[0].squeeze(1) if x_factors[0].dim() == 3 else x_factors[0]
+            x1 = x_factors[1].squeeze(1) if x_factors[1].dim() == 3 else x_factors[1]
+            attribute_vector = torch.cat([x0, x1], dim=1)  # [batch, A_length*2]
+        else:
+            attribute_vector = x_factors.squeeze(1) if x_factors.dim() == 3 else x_factors
+            
+        batch_size = attribute_vector.shape[0]
+        
+        coarse = self.coarse_transform(attribute_vector).reshape(batch_size, 8, 512)
+        fine = self.fine_transform(attribute_vector).reshape(batch_size, 10, 512)
+        
+        # Pad to full n_styles
+        if n_styles > 18:
+            padding = torch.zeros(batch_size, n_styles - 18, 512, device=attribute_vector.device)
+            progressive = torch.cat([
+                self.coarse_scale * coarse, 
+                self.fine_scale * fine,
+                padding
+            ], dim=1)
+        else:
+            progressive = torch.cat([
+                self.coarse_scale * coarse[:, :min(8, n_styles)], 
+                self.fine_scale * fine[:, :min(10, n_styles-8)] if n_styles > 8 else torch.tensor([])
+            ], dim=1)
+        
+        return progressive[:, :n_styles]
+
+
 class Ax(nn.Module):
     def __init__(self, dim):
         super(Ax, self).__init__()
@@ -52,11 +179,13 @@ class Ax(nn.Module):
         output_dw = torch.cat((output_dw0, output_dw1), dim=1)
         return output_dw, self.A, x
 
+
 def get_keys(d, name):
     if 'state_dict' in d:
         d = d['state_dict']
     d_filt = {k[len(name) + 1:]: v for k, v in d.items() if k[:len(name)] == name}
     return d_filt
+
 
 class AGEWithFSE(nn.Module):
     def __init__(self, opts):
@@ -80,6 +209,26 @@ class AGEWithFSE(nn.Module):
         # Attribute factorization module
         self.ax = Ax(self.opts.A_length)
         
+        # NEW: Amplification modules
+        self.use_amplifier = getattr(opts, 'use_edit_amplifier', True)
+        self.use_adaptive_scaler = getattr(opts, 'use_adaptive_scaler', True)
+        self.use_progressive_editor = getattr(opts, 'use_progressive_editor', False)
+        
+        if self.use_amplifier:
+            self.edit_amplifier = EditAmplifier(latent_dim=512)
+        
+        if self.use_adaptive_scaler:
+            self.adaptive_scaler = AdaptiveScaler(
+                latent_dim=512, 
+                num_attributes=self.opts.A_length  # Will receive x0 + x1
+            )
+        
+        if self.use_progressive_editor:
+            self.progressive_editor = ProgressiveAxEditor(
+                A_length=self.opts.A_length,
+                n_styles=self.opts.n_styles
+            )
+        
         # Use decoder from FSE
         self.decoder = self.encoder.decoder
         self.face_pool = torch.nn.AdaptiveAvgPool2d((256, 256))
@@ -91,35 +240,32 @@ class AGEWithFSE(nn.Module):
 
     def _setup_training_mode(self):
         """Setup which components are trainable"""
-        if hasattr(self.opts, 'train_feature_editor') and self.opts.train_feature_editor:
-            self._unfreeze_feature_editor()
-        else:
+        # ALWAYS freeze FSE encoder unless explicitly training it
+        if not getattr(self.opts, 'train_fse_encoder', False):
             self._freeze_fse_encoder()
-            
+        
         # Always train Ax module
         for param in self.ax.parameters():
             param.requires_grad = True
+        
+        # Train amplification modules
+        if self.use_amplifier:
+            for param in self.edit_amplifier.parameters():
+                param.requires_grad = True
+        
+        if self.use_adaptive_scaler:
+            for param in self.adaptive_scaler.parameters():
+                param.requires_grad = True
+        
+        if self.use_progressive_editor:
+            for param in self.progressive_editor.parameters():
+                param.requires_grad = True
 
     def _freeze_fse_encoder(self):
         """Freeze entire FSE encoder"""
         for param in self.encoder.parameters():
             param.requires_grad = False
         self.encoder.eval()
-
-    def _unfreeze_feature_editor(self):
-        """Unfreeze only the feature editor part of FSE"""
-        if hasattr(self.encoder, 'encoder'):  # FSEFull case
-            for param in self.encoder.encoder.parameters():
-                param.requires_grad = True
-            for name, param in self.encoder.named_parameters():
-                if 'encoder' not in name:
-                    param.requires_grad = False
-        else:  # FSEInverter case
-            for name, param in self.encoder.named_parameters():
-                if 'fuser' in name:
-                    param.requires_grad = True
-                else:
-                    param.requires_grad = False
 
     def load_weights(self):
         if self.opts.checkpoint_path is not None:
@@ -131,39 +277,24 @@ class AGEWithFSE(nn.Module):
                 name = k.replace('module.', '') 
                 new_state_dict[name] = v
             ckpt['state_dict'] = new_state_dict
+            
+            # Load Ax
             self.ax.load_state_dict(get_keys(ckpt, 'ax'), strict=True)
+            
+            # Try to load amplification modules
+            if self.use_amplifier and 'edit_amplifier' in str(ckpt['state_dict'].keys()):
+                self.edit_amplifier.load_state_dict(get_keys(ckpt, 'edit_amplifier'), strict=True)
+            
+            if self.use_adaptive_scaler and 'adaptive_scaler' in str(ckpt['state_dict'].keys()):
+                self.adaptive_scaler.load_state_dict(get_keys(ckpt, 'adaptive_scaler'), strict=True)
+            
+            if self.use_progressive_editor and 'progressive_editor' in str(ckpt['state_dict'].keys()):
+                self.progressive_editor.load_state_dict(get_keys(ckpt, 'progressive_editor'), strict=True)
+            
             self.__load_latent_avg(ckpt)
         else:
-            print('Using FSEInverter with checkpoint: {}'.format(self.opts.fse_checkpoint_path))
+            print('Using FSE with checkpoint: {}'.format(self.opts.fse_checkpoint_path))
             self.latent_avg = self.encoder.latent_avg
-
-    # ---------- New dynamic forward with residual Ax ---------- #
-    def apply_ax_with_residual(self, ocodes, av_codes, ax_layers=None):
-        """
-        Apply Ax edits with residual addition, dynamically mapping Ax outputs to latent layers.
-        ocodes: original latent codes from FSE
-        av_codes: average codes (for subtraction)
-        ax_layers: list of latent layers to modify (default all)
-        """
-        odw = ocodes[:, :6] - av_codes[:, :6]  # Ax edits only first 6 layers
-        dw, A, x_factors = self.ax(odw)
-
-        codes = ocodes.clone()
-        num_ax_layers = dw.shape[1]
-
-        # If no specific mapping, just map Ax outputs to first num_ax_layers
-        if ax_layers is None:
-            ax_layers = list(range(num_ax_layers))
-        else:
-            # Clip layers so we don't go out of bounds
-            ax_layers = [min(l, codes.shape[1]-1) for l in ax_layers]
-
-        # Apply Ax residuals
-        for idx, layer in enumerate(ax_layers):
-            if idx < num_ax_layers:
-                codes[:, layer, :] += dw[:, idx, :]
-
-        return codes, A, x_factors
 
     def forward(
         self, x, av_codes, resize=True, latent_mask=None, input_code=False,
@@ -177,29 +308,45 @@ class AGEWithFSE(nn.Module):
             ocodes = x
             fused_feat = None
         else:
-            with torch.set_grad_enabled(self.encoder.training):
+            # Always use no_grad for FSE unless explicitly training it
+            with torch.set_grad_enabled(getattr(self.opts, 'train_fse_encoder', False)):
                 if hasattr(self.encoder, 'encoder'):  # FSEFull
                     _, ocodes, fused_feat, _ = self.encoder(x, return_latents=True)
                 else:  # FSEInverter
                     _, ocodes, fused_feat, _ = self.encoder(x, return_latents=True)
 
         # =========================
-        # 2) Ax — RESIDUAL ONLY
+        # 2) Ax — IMPROVED WITH AMPLIFICATION
         # =========================
-        # Detach so Ax cannot collapse into the inverter
-        odw = (ocodes[:, :6] - av_codes[:, :6]).detach()
+        # Don't detach! Let gradients flow
+        odw = ocodes[:, :6] - av_codes[:, :6]
+        
+        dw, A, x_factors = self.ax(odw)  # [batch, 6, 512]
 
-        dw, A, x_factors = self.ax(odw)
-
+        # Get base scaling factor
+        ax_alpha = alpha if alpha is not None else getattr(self.opts, 'ax_alpha', 1.0)
+        
+        # Option 1: Amplify edits
+        if self.use_amplifier:
+            amplifier_scale = getattr(self.opts, 'amplifier_scale', 1.0)
+            dw = self.edit_amplifier(dw, base_scale=amplifier_scale)
+        
+        # Option 2: Adaptive per-sample scaling
+        if self.use_adaptive_scaler:
+            # x_factors is a list [x0, x1], each [batch, A_length]
+            w_mean = ocodes[:, :6].mean(dim=1)  # [batch, 512]
+            adaptive_scale = self.adaptive_scaler(w_mean, x_factors)  # [batch, 1]
+            dw = dw * adaptive_scale.unsqueeze(-1)  # Broadcast to [batch, 6, 512]
+        
         codes = ocodes.clone()
-
-        ax_alpha = (
-            alpha if alpha is not None
-            else getattr(self.opts, 'ax_alpha', 0.5)
-        )
-
-        # Residual edit (SAGE-style)
-        codes[:, :6] = ocodes[:, :6] + ax_alpha * dw
+        
+        # Option 3: Progressive editing across all layers
+        if self.use_progressive_editor:
+            progressive_edits = self.progressive_editor(x_factors, n_styles=codes.shape[1])
+            codes = codes + ax_alpha * progressive_edits
+        else:
+            # Standard: only edit first 6 layers
+            codes[:, :6] = ocodes[:, :6] + ax_alpha * dw
 
         # =========================
         # 3) Latent masking (optional)
@@ -217,12 +364,16 @@ class AGEWithFSE(nn.Module):
         # =========================
         # 4) Decode (with optional feature editing)
         # =========================
-        if getattr(self.opts, 'apply_feature_editing', False):
-            current_feature_scale = (
-                feature_scale if feature_scale is not None
-                else getattr(self.opts, 'feature_scale', 1.0)
-            )
+        current_feature_scale = (
+            feature_scale if feature_scale is not None
+            else getattr(self.opts, 'feature_scale', 0.3)  # REDUCED default
+        )
+        
+        # Reduce feature editing strength when using amplification
+        if self.use_amplifier or self.use_progressive_editor:
+            current_feature_scale *= 0.5  # Halve feature editing when amplifying Ax
 
+        if getattr(self.opts, 'apply_feature_editing', False) and fused_feat is not None:
             feats = [None] * 9 + [fused_feat] + [None] * (17 - 9)
 
             images, result_latent = self.decoder(
@@ -269,20 +420,25 @@ class AGEWithFSE(nn.Module):
                 'ocodes': ocodes
             }
 
-
     def get_code(self, x, av_codes, resize=True, latent_mask=None, return_latents=False):
+        """
+        Get codes from input image (for backward compatibility with SAGE inference)
+        Returns codes with Ax applied
+        """
         with torch.no_grad():
-            if hasattr(self.encoder, 'encoder'):
-                _, ocodes, _, _ = self.encoder(x, return_latents=True)
-            else:
-                _, ocodes, _, _ = self.encoder(x, return_latents=True)
+            outputs = self.forward(
+                x, av_codes, 
+                resize=resize, 
+                latent_mask=latent_mask,
+                return_latents=True,
+                alpha=0.0  # Don't apply Ax by default
+            )
         
-        codes, dw, x_factors = self.apply_ax_with_residual(ocodes, av_codes)
         return {
-            'codes': codes,
-            'dw': dw,
-            'x': x_factors,
-            'ocodes': ocodes
+            'codes': outputs['latent'],
+            'dw': outputs['dw'],
+            'x': outputs['x'],
+            'ocodes': outputs['ocodes']
         }
 
     def set_opts(self, opts):

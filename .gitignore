@@ -116,3 +116,5 @@ data1/
 data2/
 class_embeddings/
 Anaconda3-2025.06-0-Linux-x86_64.sh
+test_images/
+n_distributions/

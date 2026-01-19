@@ -27,7 +27,7 @@ class TrainOptions:
         self.parser.add_argument('--train_decoder', default=False, type=bool, help='Whether to train the decoder model')
         self.parser.add_argument('--start_from_latent_avg', action='store_true',
                                  help='Whether to add average latent vector to generate codes from encoder.')
-        self.parser.add_argument('--learn_in_w', action='store_true', help='Whether to learn in w space insteaf of w+')
+        self.parser.add_argument('--learn_in_w', action='store_true', help='Whether to learn in w space instead of w+')
 
         self.parser.add_argument('--class_embedding_path', default=None, type=str, help='path to class embedding')
         self.parser.add_argument('--psp_checkpoint_path', default=None, type=str, help='Path to pretrained pSp model checkpoint')
@@ -42,30 +42,43 @@ class TrainOptions:
                                 help='Path to FSE inverter checkpoint (for FSEFull model)')
         self.parser.add_argument('--use_fse_full', action='store_true',
                                 help='Use FSEFull model instead of FSEInverter')
-        self.parser.add_argument('--train_feature_editor', action='store_true',
-                                help='Train the feature editor along with Ax module')
+        self.parser.add_argument('--train_fse_encoder', action='store_true',
+                                help='Train the FSE encoder (NOT RECOMMENDED - only for advanced use)')
         self.parser.add_argument('--apply_feature_editing', action='store_true', default=True,
                                 help='Apply feature editing during training')
-        self.parser.add_argument('--feature_scale', type=float, default=1.0,
-                                help='Strength of feature editing (0.0 to 1.0)')
+        self.parser.add_argument('--feature_scale', type=float, default=0.3,
+                                help='Strength of feature editing (0.0 to 1.0) - REDUCED for better Ax visibility')
         self.parser.add_argument('--feature_scale_schedule', action='store_true',
                                 help='Gradually increase feature scale during training')
         self.parser.add_argument('--feature_scale_warmup', type=int, default=10000,
-                                help='Number of steps to warm up feature scale from 0 to 1')
-        self.parser.add_argument('--freeze_fse_encoder', action='store_true', default=True,
-                                help='Freeze FSE encoder and only train Ax module (recommended)')
-        self.parser.add_argument(
-            '--use_fse_encoder', 
-            action='store_true', 
-            help='Enable FSE mode without requiring pSp/E4E checkpoint'
-)
+                                help='Number of steps to warm up feature scale from 0 to max')
+        self.parser.add_argument('--use_fse_encoder', action='store_true', 
+                                help='Enable FSE mode without requiring pSp/E4E checkpoint')
 
+        # NEW: Amplification options
+        self.parser.add_argument('--use_edit_amplifier', action='store_true', default=True,
+                                help='Use neural network to amplify Ax edits')
+        self.parser.add_argument('--amplifier_scale', type=float, default=1.5,
+                                help='Base scaling for edit amplifier (1.0-3.0 recommended)')
+        self.parser.add_argument('--use_adaptive_scaler', action='store_true', default=True,
+                                help='Use adaptive per-sample scaling for Ax edits')
+        self.parser.add_argument('--use_progressive_editor', action='store_true', default=False,
+                                help='Apply Ax edits to all style layers progressively (experimental)')
+        self.parser.add_argument('--ax_alpha', type=float, default=1.0,
+                                help='Global scaling for Ax edits (0.5-2.0 recommended)')
 
         # Loss parameters
         self.parser.add_argument('--l2_lambda', default=1.0, type=float, help='L2 loss multiplier factor')
         self.parser.add_argument('--sparse_lambda', default=0.005, type=float, help='sparse loss for n')
         self.parser.add_argument('--orthogonal_lambda', default=0.0005, type=float, help='orthogonal loss multiplier factor for A')
-        self.parser.add_argument('--lpips_lambda', default=1.0, type=float, help='LPIPS loss multiplier factor')
+        self.parser.add_argument('--lpips_lambda', default=0.5, type=float, help='LPIPS loss multiplier (reduced to allow more editing freedom)')
+        self.parser.add_argument('--id_lambda', default=0.1, type=float, help='ID loss for identity preservation (prevents malformed faces)')
+        
+        # NEW: Diversity/editing losses
+        self.parser.add_argument('--diversity_lambda', default=0.0, type=float, 
+                                help='Encourage diverse outputs (prevents mode collapse)')
+        self.parser.add_argument('--edit_magnitude_lambda', default=0.0, type=float,
+                                help='Encourage non-zero edits (prevents Ax collapse)')
 
         # Training schedule parameters
         self.parser.add_argument('--max_steps', default=500000, type=int, help='Maximum number of training steps')
@@ -74,18 +87,18 @@ class TrainOptions:
         self.parser.add_argument('--val_interval', default=1000, type=int, help='Validation interval')
         self.parser.add_argument('--save_interval', default=3000, type=int, help='Model checkpoint interval')
 
-
     def parse(self):
         opts = self.parser.parse_args()
         
         # Set default behavior for FSE training
         if opts.fse_checkpoint_path is not None:
-            # If using FSE, automatically enable feature editing unless explicitly disabled
-            if not hasattr(opts, 'apply_feature_editing_set'):
-                opts.apply_feature_editing = True
+            # Always freeze FSE encoder unless explicitly told otherwise
+            if not opts.train_fse_encoder:
+                print("[INFO] FSE encoder will be FROZEN (recommended)")
             
-            # Freeze FSE encoder by default unless training feature editor
-            if not opts.train_feature_editor and not hasattr(opts, 'freeze_fse_encoder_set'):
-                opts.freeze_fse_encoder = True
+            # Reduce feature scale when using amplification
+            if (opts.use_edit_amplifier or opts.use_progressive_editor) and opts.feature_scale >= 0.8:
+                print(f"[WARNING] feature_scale={opts.feature_scale} is high when using amplification.")
+                print(f"[WARNING] Consider reducing to 0.2-0.5 for better Ax visibility")
         
         return opts
